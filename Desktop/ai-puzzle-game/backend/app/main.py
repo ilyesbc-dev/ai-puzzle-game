@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import os
 import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -21,7 +22,7 @@ from .config import (
     CAPTURE_WIDTH,
     CAPTURE_HEIGHT,
 )
-from .database import init_db, add_score, get_top_scores
+from .database import init_db, close_db, add_score, get_top_scores
 from .detector import detector
 from .puzzle import generate_puzzle, image_from_base64, create_demo_image
 
@@ -30,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# Lifespan – load model once
+# Lifespan – initialize storage and load the model once per server process
 # ---------------------------------------------------------------------------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -41,15 +42,19 @@ async def lifespan(app: FastAPI):
         logger.info("YOLO detector ready")
     except Exception as exc:
         logger.error("YOLO failed to load: %s – demo mode will still work", exc)
-    yield
-    # Cleanup temp files on shutdown
-    if TEMP_DIR.exists():
-        for f in TEMP_DIR.iterdir():
-            try:
-                f.unlink()
-            except Exception:
-                pass
-    logger.info("Shutdown complete")
+
+    try:
+        yield
+    finally:
+        await close_db()
+        # Temporary files are not persistent storage; clean them on shutdown.
+        if TEMP_DIR.exists():
+            for file_path in TEMP_DIR.iterdir():
+                try:
+                    file_path.unlink()
+                except Exception:
+                    logger.warning("Could not remove temporary file: %s", file_path)
+        logger.info("Shutdown complete")
 
 
 app = FastAPI(
@@ -58,10 +63,20 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# Set FRONTEND_ORIGINS to a comma-separated list of allowed frontend origins.
+# Example: https://your-app.vercel.app,https://your-custom-domain.com
+allowed_origins = [
+    origin.strip().rstrip("/")
+    for origin in os.getenv(
+        "FRONTEND_ORIGINS", "http://localhost:5173"
+    ).split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Event / local use
-    allow_credentials=True,
+    allow_origins=allowed_origins,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -142,7 +157,6 @@ async def detect_person(file: UploadFile = File(...)):
     except Exception as exc:
         raise HTTPException(400, f"Invalid image: {exc}") from exc
 
-    # Resize for consistent processing
     frame = cv2.resize(frame, (CAPTURE_WIDTH, CAPTURE_HEIGHT))
 
     try:
@@ -178,7 +192,6 @@ async def create_puzzle(body: PuzzleRequest):
     except Exception as exc:
         raise HTTPException(400, f"Invalid image data: {exc}") from exc
 
-    # Resize to a reasonable working size
     img = cv2.resize(img, (CAPTURE_WIDTH, CAPTURE_HEIGHT))
 
     try:
@@ -187,7 +200,6 @@ async def create_puzzle(body: PuzzleRequest):
         logger.exception("Puzzle generation failed")
         raise HTTPException(500, f"Puzzle generation error: {exc}") from exc
 
-    # Attach game metadata
     puzzle["difficulty"] = body.difficulty
     puzzle["time_limit"] = cfg["time_limit"]
     puzzle["base_score"] = cfg["base_score"]
@@ -209,7 +221,6 @@ async def submit_score(body: ScoreSubmit):
     if not nickname:
         raise HTTPException(400, "Nickname required")
 
-    # Simple server-side sanity check
     max_possible = DIFFICULTIES[body.difficulty.lower()]["base_score"] + 500
     if body.score > max_possible:
         raise HTTPException(400, "Score out of realistic range")
@@ -240,9 +251,9 @@ async def cleanup_temp():
     """Delete temporary captured images (called after each round)."""
     removed = 0
     if TEMP_DIR.exists():
-        for f in TEMP_DIR.iterdir():
+        for file_path in TEMP_DIR.iterdir():
             try:
-                f.unlink()
+                file_path.unlink()
                 removed += 1
             except Exception:
                 pass
