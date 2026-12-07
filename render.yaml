@@ -5,7 +5,7 @@ services:
     plan: standard
     region: frankfurt
     rootDir: Desktop/ai-puzzle-game/backend
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install --index-url https://download.pytorch.org/whl/cpu torch==2.5.1+cpu torchvision==0.20.1+cpu && pip install -r requirements.txt
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /api/health
     envVars:
